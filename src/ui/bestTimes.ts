@@ -1,14 +1,14 @@
+import {
+  DEFAULT_LEADERBOARD_STORAGE_KEY,
+  MAX_LEADERBOARD_ENTRIES,
+  createEmptyLeaderboard,
+  deserializeLeaderboard,
+  recordLeaderboardScore,
+  serializeLeaderboard,
+  type LeaderboardData,
+  type RecordScoreResult,
+} from '../core/leaderboard';
 import type { Difficulty } from '../core/types';
-
-export interface BestTimeEntry {
-  readonly durationMs: number;
-  readonly dateIso: string;
-}
-
-export type BestTimesMap = Record<Difficulty, BestTimeEntry[]>;
-
-const STORAGE_KEY = 'minesweeper:best-times:v1';
-const TOP_LIMIT = 3;
 
 const DIFFICULTY_LABELS: Readonly<Record<Difficulty, string>> = {
   beginner: '初级 (9×9)',
@@ -17,103 +17,59 @@ const DIFFICULTY_LABELS: Readonly<Record<Difficulty, string>> = {
 };
 
 const DIFFICULTY_LIST: readonly Difficulty[] = ['beginner', 'intermediate', 'expert'];
-const MEDALS: readonly string[] = ['🥇', '🥈', '🥉'];
+const RANK_BADGES: readonly string[] = ['🥇', '🥈', '🥉', '4.', '5.'];
 
-function createEmptyMap(): BestTimesMap {
-  return {
-    beginner: [],
-    intermediate: [],
-    expert: [],
-  };
-}
-
-function isValidEntry(item: unknown): item is BestTimeEntry {
-  if (typeof item !== 'object' || item === null) return false;
-  const rec = item as Record<string, unknown>;
-  return (
-    typeof rec.durationMs === 'number' &&
-    Number.isFinite(rec.durationMs) &&
-    rec.durationMs >= 0 &&
-    typeof rec.dateIso === 'string' &&
-    rec.dateIso.length > 0
-  );
-}
-
-export function loadBestTimes(): BestTimesMap {
+function readRawStorage(): string | null {
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return createEmptyMap();
-    const parsed: unknown = JSON.parse(raw);
-    if (typeof parsed !== 'object' || parsed === null) return createEmptyMap();
-
-    const obj = parsed as Record<string, unknown>;
-    const map = createEmptyMap();
-    for (const diff of DIFFICULTY_LIST) {
-      const arr = obj[diff];
-      if (Array.isArray(arr)) {
-        map[diff] = arr
-          .filter(isValidEntry)
-          .sort((a, b) => a.durationMs - b.durationMs)
-          .slice(0, TOP_LIMIT);
-      }
-    }
-    return map;
+    return window.localStorage.getItem(DEFAULT_LEADERBOARD_STORAGE_KEY);
   } catch {
-    return createEmptyMap();
+    return null;
   }
 }
 
-export function saveBestTimes(map: BestTimesMap): void {
+function writeRawStorage(serialized: string): void {
   try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(map));
+    window.localStorage.setItem(DEFAULT_LEADERBOARD_STORAGE_KEY, serialized);
   } catch {
     // 忽略隐私模式或配额受限导致的写入异常
   }
 }
 
+/**
+ * 读取并反序列化本地排行榜数据（底层校验、排序与前 5 截断由 `src/core/leaderboard.ts` 完成）
+ */
+export function loadBestTimes(): LeaderboardData {
+  return deserializeLeaderboard(readRawStorage());
+}
+
+/**
+ * 记录新通关用时并持久化（底层排序、前 5 名截断与序列化直接复用 `src/core/leaderboard.ts` 纯函数）
+ */
 export function recordBestTime(
   difficulty: Difficulty,
   durationMs: number,
-): { readonly rank: number | null; readonly entries: readonly BestTimeEntry[] } {
+): RecordScoreResult {
   const safeDuration = Math.max(1, Math.round(durationMs));
-  const map = loadBestTimes();
-  const list = map[difficulty];
+  const currentData = loadBestTimes();
+  const result = recordLeaderboardScore(currentData, difficulty, safeDuration);
 
-  const newEntry: BestTimeEntry = {
-    durationMs: safeDuration,
-    dateIso: new Date().toISOString(),
-  };
-
-  let insertIndex = list.findIndex((item) => safeDuration < item.durationMs);
-  if (insertIndex === -1) {
-    insertIndex = list.length;
+  if (result.updated) {
+    writeRawStorage(serializeLeaderboard(result.data));
   }
 
-  if (insertIndex >= TOP_LIMIT) {
-    return { rank: null, entries: list };
-  }
-
-  const updated = [
-    ...list.slice(0, insertIndex),
-    newEntry,
-    ...list.slice(insertIndex),
-  ].slice(0, TOP_LIMIT);
-
-  map[difficulty] = updated;
-  saveBestTimes(map);
-
-  return {
-    rank: insertIndex + 1,
-    entries: updated,
-  };
+  return result;
 }
 
-export function clearBestTimes(): void {
+/**
+ * 清空本地最佳战绩记录
+ */
+export function clearBestTimes(): LeaderboardData {
   try {
-    window.localStorage.removeItem(STORAGE_KEY);
+    window.localStorage.removeItem(DEFAULT_LEADERBOARD_STORAGE_KEY);
   } catch {
     // ignore
   }
+  return createEmptyLeaderboard();
 }
 
 export function formatDuration(durationMs: number): string {
@@ -157,7 +113,7 @@ export class BestTimesModal {
     const title = document.createElement('h2');
     title.id = 'ms-best-times-title';
     title.className = 'ms-modal-title';
-    title.textContent = '🏆 最佳战绩 (Top 3)';
+    title.textContent = `🏆 最佳战绩 (Top ${MAX_LEADERBOARD_ENTRIES})`;
 
     const closeBtn = document.createElement('button');
     closeBtn.type = 'button';
@@ -269,13 +225,13 @@ export class BestTimesModal {
       } else {
         const list = document.createElement('ol');
         list.className = 'ms-best-list';
-        entries.slice(0, TOP_LIMIT).forEach((entry, idx) => {
+        entries.forEach((entry, idx) => {
           const item = document.createElement('li');
           item.className = 'ms-best-item';
 
           const rankSpan = document.createElement('span');
           rankSpan.className = 'ms-best-rank';
-          rankSpan.textContent = `${MEDALS[idx] ?? `#${idx + 1}`}`;
+          rankSpan.textContent = RANK_BADGES[idx] ?? `${idx + 1}.`;
 
           const timeSpan = document.createElement('span');
           timeSpan.className = 'ms-best-time';
@@ -283,7 +239,7 @@ export class BestTimesModal {
 
           const dateSpan = document.createElement('span');
           dateSpan.className = 'ms-best-date';
-          dateSpan.textContent = formatDateShort(entry.dateIso);
+          dateSpan.textContent = formatDateShort(entry.recordedAt);
 
           item.append(rankSpan, timeSpan, dateSpan);
           list.appendChild(item);
