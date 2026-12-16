@@ -1,6 +1,16 @@
-import type { Difficulty, GameState, IMinesweeperEngine, Position } from '../core/types';
+import type {
+  Difficulty,
+  GameState,
+  GameStatus,
+  IMinesweeperEngine,
+  Position,
+} from '../core/types';
+import { BestTimesModal, formatDuration, recordBestTime } from './bestTimes';
 
 type TouchMode = 'reveal' | 'flag';
+type ThemeMode = 'dark' | 'win95';
+
+const THEME_STORAGE_KEY = 'minesweeper:theme:v1';
 
 const DIFFICULTY_OPTIONS: readonly { value: Difficulty; label: string }[] = [
   { value: 'beginner', label: '初级 (9×9 / 10雷)' },
@@ -33,28 +43,51 @@ function formatCounter(value: number): string {
   return String(clamped).padStart(3, '0');
 }
 
+function loadSavedTheme(): ThemeMode {
+  try {
+    const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+    return saved === 'win95' ? 'win95' : 'dark';
+  } catch {
+    return 'dark';
+  }
+}
+
+function saveTheme(theme: ThemeMode): void {
+  try {
+    window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+  } catch {
+    // ignore
+  }
+}
+
 /**
- * 扫雷视图与交互层（V1.1）
+ * 扫雷视图与交互层（V1.1 + 主题切换与最佳战绩）
  *
  * 严格遵循单向依赖：仅通过 `IMinesweeperEngine` 公开方法驱动状态更新。
  */
 export class BoardView {
   private readonly container: HTMLElement;
   private readonly engine: IMinesweeperEngine;
+  private readonly shell: HTMLElement;
   private readonly difficultySelect: HTMLSelectElement;
   private readonly modeToggleButton: HTMLButtonElement;
+  private readonly themeToggleButton: HTMLButtonElement;
+  private readonly bestTimesButton: HTMLButtonElement;
   private readonly minesDisplay: HTMLElement;
   private readonly timerDisplay: HTMLElement;
   private readonly resetButton: HTMLButtonElement;
   private readonly statusBanner: HTMLElement;
   private readonly boardWrapper: HTMLElement;
   private readonly gridElement: HTMLElement;
+  private readonly bestTimesModal: BestTimesModal;
   private readonly unsubscribe: () => void;
 
   private timerId: number | null;
   private lastCols: number;
   private lastRows: number;
   private touchMode: TouchMode;
+  private theme: ThemeMode;
+  private prevStatus: GameStatus;
   private explodedCells: Set<string>;
 
   // 长按与双键和弦交互状态
@@ -72,6 +105,8 @@ export class BoardView {
     this.lastCols = 0;
     this.lastRows = 0;
     this.touchMode = 'reveal';
+    this.theme = loadSavedTheme();
+    this.prevStatus = engine.getState().status;
     this.explodedCells = new Set();
     this.longPressTimer = null;
     this.longPressTriggered = false;
@@ -82,8 +117,8 @@ export class BoardView {
 
     this.container.innerHTML = '';
 
-    const shell = document.createElement('main');
-    shell.className = 'ms-app';
+    this.shell = document.createElement('main');
+    this.shell.className = 'ms-app';
 
     const header = document.createElement('header');
     header.className = 'ms-header';
@@ -98,9 +133,20 @@ export class BoardView {
     const controlsGroup = document.createElement('div');
     controlsGroup.className = 'ms-controls-group';
 
+    this.themeToggleButton = document.createElement('button');
+    this.themeToggleButton.type = 'button';
+    this.themeToggleButton.className = 'ms-btn';
+    this.themeToggleButton.setAttribute('aria-label', '切换经典 Win95 与现代暗黑主题');
+
+    this.bestTimesButton = document.createElement('button');
+    this.bestTimesButton.type = 'button';
+    this.bestTimesButton.className = 'ms-btn';
+    this.bestTimesButton.textContent = '🏆 最佳战绩';
+    this.bestTimesButton.setAttribute('aria-label', '查看最佳战绩排行榜');
+
     this.modeToggleButton = document.createElement('button');
     this.modeToggleButton.type = 'button';
-    this.modeToggleButton.className = 'ms-mode-btn';
+    this.modeToggleButton.className = 'ms-btn ms-mode-btn';
     this.modeToggleButton.setAttribute('aria-label', '切换点击模式（翻开或插旗）');
     this.updateModeButton();
 
@@ -114,7 +160,12 @@ export class BoardView {
       this.difficultySelect.appendChild(optEl);
     }
 
-    controlsGroup.append(this.modeToggleButton, this.difficultySelect);
+    controlsGroup.append(
+      this.themeToggleButton,
+      this.bestTimesButton,
+      this.modeToggleButton,
+      this.difficultySelect,
+    );
     titleRow.append(title, controlsGroup);
 
     const hud = document.createElement('div');
@@ -160,9 +211,12 @@ export class BoardView {
     this.gridElement.setAttribute('role', 'grid');
     this.boardWrapper.appendChild(this.gridElement);
 
-    shell.append(header, this.boardWrapper);
-    this.container.appendChild(shell);
+    this.shell.append(header, this.boardWrapper);
+    this.container.appendChild(this.shell);
 
+    this.bestTimesModal = new BestTimesModal(this.shell);
+
+    this.applyTheme(this.theme);
     this.bindEvents();
     this.unsubscribe = this.engine.subscribe((state) => this.render(state));
     this.render(this.engine.getState());
@@ -172,10 +226,22 @@ export class BoardView {
     this.stopTimer();
     this.clearLongPress();
     this.unsubscribe();
+    this.bestTimesModal.destroy();
     this.container.innerHTML = '';
   }
 
   private bindEvents(): void {
+    this.themeToggleButton.addEventListener('click', () => {
+      const nextTheme: ThemeMode = this.theme === 'dark' ? 'win95' : 'dark';
+      this.applyTheme(nextTheme);
+      saveTheme(nextTheme);
+    });
+
+    this.bestTimesButton.addEventListener('click', () => {
+      const currentDiff = this.engine.getState().difficulty ?? 'beginner';
+      this.bestTimesModal.open({ highlightDifficulty: currentDiff });
+    });
+
     this.difficultySelect.addEventListener('change', () => {
       const selected = this.difficultySelect.value as Difficulty;
       this.explodedCells.clear();
@@ -227,7 +293,7 @@ export class BoardView {
       }
     });
 
-    // 中键快捷排雷（auxclick 兼容性更好）
+    // 中键快捷排雷
     this.gridElement.addEventListener('auxclick', (event) => {
       if (event.button !== 1) return;
       event.preventDefault();
@@ -308,6 +374,20 @@ export class BoardView {
     this.gridElement.addEventListener('pointercancel', cancelTouchTimer);
   }
 
+  private applyTheme(theme: ThemeMode): void {
+    this.theme = theme;
+    document.documentElement.dataset.theme = theme;
+    this.shell.dataset.theme = theme;
+
+    if (theme === 'win95') {
+      this.themeToggleButton.textContent = '🌙 切换暗黑';
+      this.themeToggleButton.title = '当前为经典 Windows 95 复古风，点击切换至现代护眼暗黑模式';
+    } else {
+      this.themeToggleButton.textContent = '🪟 Win95 复古';
+      this.themeToggleButton.title = '当前为现代护眼暗黑模式，点击切换至经典 Windows 95 立体灰白风';
+    }
+  }
+
   private triggerReveal(row: number, col: number): void {
     const nextState = this.engine.revealCell(row, col);
     if (nextState.status === 'lost' && nextState.grid[row]?.[col]?.isMine) {
@@ -372,6 +452,10 @@ export class BoardView {
   }
 
   private render(state: GameState): void {
+    const transitionedToWon =
+      this.prevStatus !== 'won' && state.status === 'won';
+    this.prevStatus = state.status;
+
     if (state.status === 'idle') {
       this.explodedCells.clear();
     }
@@ -388,6 +472,23 @@ export class BoardView {
 
     this.syncTimer(state);
     this.renderGrid(state);
+
+    if (transitionedToWon && state.difficulty !== null && state.startTime !== null) {
+      const durationMs = Math.max(
+        1,
+        (state.endTime ?? Date.now()) - state.startTime,
+      );
+      const { rank } = recordBestTime(state.difficulty, durationMs);
+      const timeLabel = formatDuration(durationMs);
+      const winSummary =
+        rank !== null
+          ? `🎉 新纪录！本次用时 ${timeLabel}，位列当前难度第 ${rank} 名！`
+          : `✅ 通关成功！本次用时 ${timeLabel}`;
+      this.bestTimesModal.open({
+        highlightDifficulty: state.difficulty,
+        winSummary,
+      });
+    }
   }
 
   private renderGrid(state: GameState): void {
